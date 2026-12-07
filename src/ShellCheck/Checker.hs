@@ -22,6 +22,7 @@ module ShellCheck.Checker (checkScript, ShellCheck.Checker.runTests) where
 
 import ShellCheck.Analyzer
 import ShellCheck.ASTLib
+import ShellCheck.Data (shellFromFilename)
 import ShellCheck.EditorConfig
 import ShellCheck.Interface
 import ShellCheck.Parser
@@ -50,18 +51,6 @@ tokenToPosition startMap t = fromMaybe fail $ do
     }
   where
     fail = error "Internal shellcheck error: id doesn't exist. Please report!"
-
-shellFromFilename filename = listToMaybe candidates
-  where
-    shellExtensions = [(".ksh", Ksh)
-                      ,(".bash", Bash)
-                      ,(".bats", Bash)
-                      ,(".dash", Dash)
-                      ,(".envrc", Bash)]
-                      -- The `.sh` is too generic to determine the shell:
-                      -- We fallback to Bash in this case and emit SC2148 if there is no shebang
-    candidates =
-        [sh | (ext,sh) <- shellExtensions, ext `isSuffixOf` filename]
 
 checkScript :: Monad m => SystemInterface m -> CheckSpec -> m CheckResult
 checkScript sys spec = do
@@ -202,6 +191,55 @@ prop_editorConfigNonMatchingSectionIgnored =
         "#!/bin/sh\necho $1"
 
 prop_findsParseIssue = check "echo \"$12\"" == [1037]
+
+prop_kshCoprocessRead =
+    null $ check "#!/bin/ksh\nprintf '%s\\n' data |&\nread -pr record\nprintf '%s\\n' \"$record\""
+
+prop_kshCoprocessReadWithoutSpaces =
+    null $ check "#!/bin/ksh\nprintf '%s\\n' data|&read -r record <&p\nprintf '%s\\n' \"$record\""
+
+prop_kshCoprocessAssignmentScope =
+    [2030, 2031] == check "#!/bin/ksh\nvalue=parent\nvalue=child && : |&\nwait \"$!\"\nprintf '%s\\n' \"$value\""
+
+prop_kshCoprocessEof = null $ check "#!/bin/ksh\ntrue|&"
+
+prop_kshCoprocessFilename =
+    null $ checkWithSpec [] emptyCheckSpec {
+        csFilename = "example.ksh",
+        csScript = "true|&"
+    }
+
+prop_kshCoprocessDirective =
+    null $ check "#!/bin/bash\n#shellcheck shell=ksh\ntrue|&"
+
+prop_kshCoprocessRc =
+    null $ checkWithRc "shell=ksh\n" emptyCheckSpec {
+        csScript = "#!/bin/bash\ntrue|&"
+    }
+
+prop_kshCoprocessDirectiveOverridesRc =
+    null $ checkWithRc "shell=bash\n" emptyCheckSpec {
+        csScript = "#!/bin/bash\n#shellcheck shell=ksh\ntrue|&"
+    }
+
+prop_kshCoprocessOverride =
+    null $ checkWithSpec [] emptyCheckSpec {
+        csShellTypeOverride = Just Ksh,
+        csScript = "#!/bin/bash\ntrue|&"
+    }
+
+prop_kshCoprocessInSourcedCode =
+    null $ checkWithIncludes [("helper", "#!/bin/bash\ntrue |&")] "#!/bin/ksh\n. helper"
+
+prop_bashStderrPipe = null $ check "#!/bin/bash\nprintf '%s\\n' data |&\ncat"
+
+prop_bashOverrideKeepsStderrPipe =
+    [1072] == checkWithSpec [] emptyCheckSpec {
+        csShellTypeOverride = Just Bash,
+        csScript = "#!/bin/ksh\n#shellcheck shell=ksh\ntrue|&"
+    }
+
+prop_shStderrPipe = check "#!/bin/sh\nprintf '%s\\n' data |& cat" == [3029]
 
 prop_commentDisablesParseIssue1 =
     null $ check "#shellcheck disable=SC1037\necho \"$12\""
@@ -359,6 +397,56 @@ prop_canDisableShebangWarning = null $ result
         csScript = "#shellcheck disable=SC2148\nfoo"
     }
 
+prop_warnsButIgnoresLeadingCommentWithFilename = [1113, 2148] == result
+  where
+    result = checkWithSpec [] emptyCheckSpec {
+        csFilename = "file.sh",
+        csScript = "# /usr/bin/python is an interpreter\n/usr/bin/python \"$@\""
+    }
+
+prop_canIgnoreLeadingFormatWarning1 = [2148] == result
+  where
+    result = checkWithSpec [] emptyCheckSpec {
+        csFilename = "file.sh",
+        csScript = "# /usr/bin/python is an interpreter\n# shellcheck disable=SC1113\n/usr/bin/python \"$@\""
+    }
+
+-- This technically avoids the warning, but either way
+prop_canIgnoreLeadingFormatWarning2 = [2148] == result
+  where
+    result = checkWithSpec [] emptyCheckSpec {
+        csFilename = "file.sh",
+        csScript = "# shellcheck disable=SC1113\n# /usr/bin/python is an interpreter\n/usr/bin/python \"$@\""
+    }
+
+prop_canIgnoreLeadingFormatWarning3 = null result
+  where
+    result = checkWithSpec [] emptyCheckSpec {
+        csFilename = "file.sh",
+        csScript = "# /etc/profile -- Shell Initialization\n# shellcheck disable=SC1113 shell=sh\nVAR=VALUE\nexport VAR\n"
+    }
+
+prop_onlyFirstLineCanTriggerMissingBangWarning = [2148] == result
+  where
+    result = checkWithSpec [] emptyCheckSpec {
+        csFilename = "file.sh",
+        csScript = "# shell init file\n# /etc/profile is my name and init is my game\n echo 'Hello World' >&2\n"
+    }
+
+prop_bangInLeadingCommentIsNotShebang = [2086] == result
+  where
+    result = checkWithSpec [] emptyCheckSpec {
+        csFilename = "file.bash",
+        csScript = "# Notes:\n#  ! python is needed for the helper\necho $1\n"
+    }
+
+prop_stillWarnsAboutSpacedShebangAfterComment = [1115, 1128] == result
+  where
+    result = checkWithSpec [] emptyCheckSpec {
+        csFilename = "file.sh",
+        csScript = "# Copyright\n#  !/bin/sh\necho b\n"
+    }
+
 prop_canDisableAllWarnings = result == [2086]
   where
     result = checkWithSpec [] emptyCheckSpec {
@@ -385,6 +473,14 @@ prop_sourcedFileUsesOriginalShellExtension = result == [2079]
     result = checkWithSpec [("file.ksh", "(( 3.14 ))")] emptyCheckSpec {
         csFilename = "file.bash",
         csScript = "source file.ksh",
+        csCheckSourced = True
+    }
+
+prop_sourcedCommandInExpansionDoesntCrash = result == [2034]
+  where
+    result = checkWithSpec [("lib.sh", "echo hello")] emptyCheckSpec {
+        csFilename = "file.bash",
+        csScript = "x=$(source lib.sh)",
         csCheckSourced = True
     }
 
@@ -437,6 +533,13 @@ prop_NoRCWontLookAtFile = result == [2086]
 prop_brokenRcGetsWarning = result == [1134, 2086]
   where
     result = checkWithRc "rofl" emptyCheckSpec {
+        csScript = "#!/bin/sh\necho $1",
+        csIgnoreRC = False
+    }
+
+prop_unknownRcDirectiveGetsWarning = result == [1107, 2086]
+  where
+    result = checkWithRc "foo=bar" emptyCheckSpec {
         csScript = "#!/bin/sh\necho $1",
         csIgnoreRC = False
     }
@@ -596,15 +699,48 @@ prop_fileWinsWhenSuppressingDfa2 = result == [2317]
 prop_flagWinsWhenSuppressingDfa1 = result == [2317]
   where
     result = checkWithRc "extended-analysis=false" emptyCheckSpec {
-        csScript = "#!/bin/sh\n# shellcheck extended-analysis=false\nexit; foo;",
-        csExtendedAnalysis = Just True
+        csScript = "#!/bin/sh\n# shellcheck extended-analysis=none\nexit; foo;",
+        csExtendedAnalysis = Just ExtendedAnalysisFull
     }
 
 prop_flagWinsWhenSuppressingDfa2 = null result
   where
     result = checkWithRc "extended-analysis=true" emptyCheckSpec {
-        csScript = "#!/bin/sh\n# shellcheck extended-analysis=true\nexit; foo;",
-        csExtendedAnalysis = Just False
+        csScript = "#!/bin/sh\n# shellcheck extended-analysis=full\nexit; foo;",
+        csExtendedAnalysis = Just ExtendedAnalysisNone
+    }
+
+-- 'local' still does data-flow analysis within a file...
+prop_localKeepsIntraFileDfa = 2317 `elem` result
+  where
+    result = getErrors (mockedSystemInterface []) emptyCheckSpec {
+        csScript = "#!/bin/sh\nexit; foo;",
+        csExtendedAnalysis = Just ExtendedAnalysisLocal
+    }
+
+-- ...but treats sourced files as boundaries, so it does not use data flow
+-- from a sourced file (here: that f() always exits) the way 'full' does.
+prop_localTreatsSourcesAsBoundary = 2317 `notElem` result
+  where
+    result = getErrors (mockedSystemInterface [("lib", "f() { exit 1; }")]) emptyCheckSpec {
+        csScript = "#!/bin/sh\nsource lib\nf\nfoo",
+        csCheckSourced = True,
+        csExtendedAnalysis = Just ExtendedAnalysisLocal
+    }
+
+prop_localDirectiveTreatsSourcesAsBoundary = 2317 `notElem` result
+  where
+    result = getErrors (mockedSystemInterface [("lib", "f() { exit 1; }")]) emptyCheckSpec {
+        csScript = "#!/bin/sh\n# shellcheck extended-analysis=local\nsource lib\nf\nfoo",
+        csCheckSourced = True
+    }
+
+prop_fullFollowsDataFlowIntoSources = 2317 `elem` result
+  where
+    result = getErrors (mockedSystemInterface [("lib", "f() { exit 1; }")]) emptyCheckSpec {
+        csScript = "#!/bin/sh\nsource lib\nf\nfoo",
+        csCheckSourced = True,
+        csExtendedAnalysis = Just ExtendedAnalysisFull
     }
 
 return []

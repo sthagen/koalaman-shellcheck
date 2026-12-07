@@ -62,6 +62,9 @@ verify :: CommandCheck -> String -> Bool
 verify f s = producesComments (getChecker [f]) s == Just True
 verifyNot f s = producesComments (getChecker [f]) s == Just False
 
+verifyCodes :: CommandCheck -> String -> [Integer] -> Bool
+verifyCodes f s c = runAndGetCodes (getChecker [f]) s == Just c
+
 commandChecks :: [CommandCheck]
 commandChecks = [
     checkTr
@@ -121,6 +124,7 @@ optionalCommandChecks :: [(CheckDescription, CommandCheck)]
 optionalCommandChecks = [
     (newCheckDescription {
         cdName = "deprecate-which",
+        cdId = [2230],
         cdDescription = "Suggest 'command -v' instead of 'which'",
         cdPositive = "which javac",
         cdNegative = "command -v javac"
@@ -131,7 +135,7 @@ optionalCheckMap = M.fromList $ map (\(desc, check) -> (cdName desc, check)) opt
 prop_verifyOptionalExamples = all check optionalCommandChecks
   where
     check (desc, check) =
-      verify check (cdPositive desc)
+      runAndGetCodes (getChecker [check]) (cdPositive desc) == Just (cdId desc)
       && verifyNot check (cdNegative desc)
 
 -- Run a check against the getopt parser. If it fails, the lists are empty.
@@ -408,8 +412,8 @@ prop_checkGrepSendsPipefail2 = verify checkGrepSendsPipefail "set -o pipefail; c
 prop_checkGrepSendsPipefail3 = verify checkGrepSendsPipefail "set -o pipefail; cat file | grep -iq pattern"
 prop_checkGrepSendsPipefail4 = verify checkGrepSendsPipefail "set -o pipefail; cmd1 | cmd2 | grep -q pattern"
 prop_checkGrepSendsPipefail5 = verify checkGrepSendsPipefail "set -euo pipefail; cmd | grep -q foo"
-prop_checkGrepSendsPipefail6 = verify checkGrepSendsPipefail "set -o pipefail; cmd | grep -m 2 foo | cmd2"
-prop_checkGrepSendsPipefail7 = verify checkGrepSendsPipefail "set -o pipefail; cmd | grep -L foo | cmd2"
+prop_checkGrepSendsPipefail6 = verify checkGrepSendsPipefail "set -o pipefail; if cmd | grep -m 2 foo | cmd2; then true; fi"
+prop_checkGrepSendsPipefail7 = verify checkGrepSendsPipefail "set -e -o pipefail; cmd | grep -L foo | cmd2"
 
 prop_checkGrepSendsPipefailN1 = verifyNot checkGrepSendsPipefail "cat file | grep -q pattern"
 prop_checkGrepSendsPipefailN2 = verifyNot checkGrepSendsPipefail "set -o pipefail; grep -q pattern file"
@@ -421,6 +425,7 @@ prop_checkGrepSendsPipefailN7 = verifyNot checkGrepSendsPipefail "set -o pipefai
 prop_checkGrepSendsPipefailN8 = verifyNot checkGrepSendsPipefail "set -o pipefail; cmd1 | grep -eq pattern"
 prop_checkGrepSendsPipefailN9 = verifyNot checkGrepSendsPipefail "set -o pipefail; cmd1 | grep --regexp -q"
 prop_checkGrepSendsPipefailN10 = verifyNot checkGrepSendsPipefail "set -o pipefail; cmd1 | grep -- -q"
+prop_checkGrepSendsPipefailN11 = verifyNot checkGrepSendsPipefail "set -o pipefail; cmd | grep -m 2 foo | cmd2"
 
 checkGrepSendsPipefail = CommandCheck (Basename "grep") checkGrepSendsPipefailImpl
 
@@ -433,39 +438,57 @@ checkFgrepSendsPipefail = CommandCheck (Basename "fgrep") checkGrepSendsPipefail
 -- Catches occurrences of "grep -q" and variants, such as "-m" or "-L", inside of pipes under pipefail.
 checkGrepSendsPipefailImpl cmd = do
     pipefail <- asks hasPipefail
+    errexit <- asks hasErrexit
     astPath <- getPathM cmd
     sequence_ $ do
         guard pipefail
         opts <- map fst <$> parseGrepOpts (arguments cmd)
-        guard $ any isEarlyExitFlag opts
+        let isQuiet = any (`elem` quietFlags) opts
+        let isEarlyExit = isQuiet || any (`elem` earlyExitFlags) opts
+        guard $ isEarlyExit
         _simpleCmd:grepRedirectingCmd:parentNodes <- Just $ NE.toList astPath
         T_Pipeline _ _ (_first:redirectingCmds) <- listToMaybe parentNodes
         guard $ any (\node -> getId node == getId grepRedirectingCmd) redirectingCmds
+        guard $ isQuiet || errexit || isCondition (grepRedirectingCmd NE.:| parentNodes)
         return $ warn (getId cmd) 2337 warnMsg
   where
     -- Contains "L", even though BSD grep does not exit early with this flag,
     -- but GNU grep does. This is consistent with the linter practice of warning
     -- about potential problems, while also allowing users to disable specific
     -- linter checks locally.
-    earlyExitFlags = ["q", "quiet", "--silent", "m", "max-count", "L"]
-    isEarlyExitFlag name = name `elem` earlyExitFlags
+    quietFlags = ["q", "quiet", "--silent"]
+    earlyExitFlags = ["m", "max-count", "L"]
     parseGrepOpts = getOpts (True, True)
         "cilLnoqsvwxhHrRbaEFGPe:f:m:A:B:C:d:D:"
         (map (\name -> (name, True)) longOptionsConsumingParameter)
     longOptionsConsumingParameter =
         ["regexp", "file", "max-count", "after-context", "before-context",
             "context", "directories", "devices"]
-    warnMsg = unwords $
-      [
-        "In pipefail mode, flags like -q, -m, or -L can cause grep to exit early, aborting the pipeline with SIGPIPE.",
-        "Use a non-pipe input like '< <(cmd)' or '<<<' instead."
-      ]
+    warnMsg = "In pipefail mode, the exit code of grep -q/-m/-L is subject to a race. " ++
+              "Use a non-pipe input like '< <(cmd)' or '<<<' instead."
 
 
 prop_checkTrapQuotes1 = verify checkTrapQuotes "trap \"echo $num\" INT"
 prop_checkTrapQuotes1a = verify checkTrapQuotes "trap \"echo `ls`\" INT"
 prop_checkTrapQuotes2 = verifyNot checkTrapQuotes "trap 'echo $num' INT"
 prop_checkTrapQuotes3 = verify checkTrapQuotes "trap \"echo $((1+num))\" EXIT DEBUG"
+prop_checkTrapQuotes4 = verifyNot checkTrapQuotes "readonly num; trap \"echo $num\" INT"
+prop_checkTrapQuotes5 = verifyNot checkTrapQuotes "num=1; readonly num; trap \"echo ${num}\" INT"
+prop_checkTrapQuotes6 = verifyNot checkTrapQuotes "declare -r num=1; trap \"echo $num\" INT"
+prop_checkTrapQuotes7 = verifyNot checkTrapQuotes "typeset -r num=1; trap \"echo $num\" INT"
+prop_checkTrapQuotes8 = verify checkTrapQuotes "trap \"echo $num\" INT; readonly num"
+prop_checkTrapQuotes9 = verify checkTrapQuotes "declare num=1; trap \"echo $num\" INT"
+prop_checkTrapQuotes10 = verifyNot checkTrapQuotes "f() { readonly num=1; }; f; trap \"echo $num\" ERR"
+prop_checkTrapQuotes11 = verify checkTrapQuotes "readonly num; f() { local num; trap \"echo $num\" ERR; }"
+prop_checkTrapQuotes12 = verifyNot checkTrapQuotes "f() { local -r num; trap \"echo $num\" ERR; }"
+prop_checkTrapQuotes13 = verify checkTrapQuotes "readonly num; trap \"echo $num $other\" ERR"
+prop_checkTrapQuotes14 = verify checkTrapQuotes "[ \"$1\" ] && readonly num; trap \"echo $num\" ERR"
+prop_checkTrapQuotes15 = verifyNot checkTrapQuotes "if [ \"$1\" ]; then readonly num=1; else readonly num=2; fi; trap \"echo $num\" ERR"
+prop_checkTrapQuotes16 = verify checkTrapQuotes "f() { readonly num=1; }; trap \"echo $num\" ERR"
+prop_checkTrapQuotes17 = verify checkTrapQuotes "readonly -f num; trap \"echo $num\" ERR"
+prop_checkTrapQuotes18 = verifyNot checkTrapQuotes "builtin readonly num; trap \"echo $num\" ERR"
+prop_checkTrapQuotes19 = verify checkTrapQuotes "f() { local -r num; }; f; trap \"echo $num\" ERR"
+prop_checkTrapQuotes20 = verifyNot checkTrapQuotes "f() { declare -gr num; }; f; trap \"echo $num\" ERR"
 checkTrapQuotes = CommandCheck (Exactly "trap") (f . arguments) where
     f (x:_) = checkTrap x
     f _ = return ()
@@ -474,9 +497,20 @@ checkTrapQuotes = CommandCheck (Exactly "trap") (f . arguments) where
     warning id = warn id 2064 "Use single quotes, otherwise this expands now rather than when signalled."
     checkExpansions (T_DollarExpansion id _) = warning id
     checkExpansions (T_Backticked id _) = warning id
-    checkExpansions (T_DollarBraced id _ _) = warning id
+    checkExpansions (T_DollarBraced id _ word) = do
+        params <- ask
+        let name = concat $ oversimplify word
+        unless (isVariableName name && isReadonly params id name) $
+            warning id
     checkExpansions (T_DollarArithmetic id _) = warning id
     checkExpansions _ = return ()
+
+    -- A readonly variable can never change value, so it doesn't matter
+    -- whether it's expanded now or when the trap runs.
+    isReadonly params id name = fromMaybe False $ do
+        cfga <- cfgAnalysis params
+        state <- CF.getIncomingState cfga id
+        CF.variableMustBeDeclaredReadonly state name
 
 
 prop_checkReturn1 = verifyNot checkReturn "return"
@@ -486,9 +520,31 @@ prop_checkReturn4 = verifyNot checkReturn "return $((a|b))"
 prop_checkReturn5 = verify checkReturn "return -1"
 prop_checkReturn6 = verify checkReturn "return 1000"
 prop_checkReturn7 = verify checkReturn "return 'hello world'"
-checkReturn = CommandCheck (Exactly "return") (returnOrExit
-        (\c -> err c 2151 "Only one integer 0-255 can be returned. Use stdout for other data.")
-        (\c -> err c 2152 "Can only return 0-255. Other data should be written to stdout."))
+-- Return a safe value.
+prop_checkReturn8A = verifyCodes checkReturn "#!/bin/sh\nf() { return 0; }; f" []
+prop_checkReturn8B = verifyCodes checkReturn "#!/bin/bash\nf() { return 0; }; f" []
+prop_checkReturn8C = verifyCodes checkReturn "#!/bin/dash\nf() { return 0; }; f" []
+prop_checkReturn8D = verifyCodes checkReturn "#!/bin/ksh\nf() { return 0; }; f" []
+prop_checkReturn8E = verifyCodes checkReturn "#!/bin/busybox sh\nf() { return 0; }; f" []
+-- Return not-a-number. Not supported on any shell, but bash treats it as 2, ksh as 0, the rest error.
+prop_checkReturn9A = verifyCodes checkReturn "#!/bin/sh\nf() { return asdf; }; f" [2152]
+prop_checkReturn9B = verifyCodes checkReturn "#!/bin/bash\nf() { return asdf; }; f" [2152]
+prop_checkReturn9C = verifyCodes checkReturn "#!/bin/dash\nf() { return asdf; }; f" [2152]
+prop_checkReturn9D = verifyCodes checkReturn "#!/bin/ksh\nf() { return asdf; }; f" [2152]
+prop_checkReturn9E = verifyCodes checkReturn "#!/bin/busybox sh\nf() { return asdf; }; f" [2152]
+-- Return negative. Dash and Busybox error, bash wraps, ksh allows.
+prop_checkReturn10A = verifyCodes checkReturn "#!/bin/sh\nf() { return -1; }; f" [3426]
+prop_checkReturn10B = verifyCodes checkReturn "#!/bin/bash\nf() { return -1; }; f" [2341]
+prop_checkReturn10C = verifyCodes checkReturn "#!/bin/dash\nf() { return -1; }; f" [2339]
+prop_checkReturn10D = verifyCodes checkReturn "#!/bin/ksh\nf() { return -1; }; f" []
+prop_checkReturn10E = verifyCodes checkReturn "#!/bin/busybox sh\nf() { return -1; }; f" [2339]
+-- Return out-of-bounds. Bash and Busybox error, bash wraps, dash and ksh allows.
+prop_checkReturn11A = verifyCodes checkReturn "#!/bin/sh\nf() { return 1000; }; f" [3426]
+prop_checkReturn11B = verifyCodes checkReturn "#!/bin/bash\nf() { return 1000; }; f" [2341]
+prop_checkReturn11C = verifyCodes checkReturn "#!/bin/dash\nf() { return 1000; }; f" []
+prop_checkReturn11D = verifyCodes checkReturn "#!/bin/ksh\nf() { return 1000; }; f" []
+prop_checkReturn11E = verifyCodes checkReturn "#!/bin/busybox sh\nf() { return 1000; }; f" [2341]
+checkReturn = CommandCheck (Exactly "return") (returnOrExit False)
 
 prop_checkExit1 = verifyNot checkExit "exit"
 prop_checkExit2 = verifyNot checkExit "exit 1"
@@ -497,21 +553,76 @@ prop_checkExit4 = verifyNot checkExit "exit $((a|b))"
 prop_checkExit5 = verify checkExit "exit -1"
 prop_checkExit6 = verify checkExit "exit 1000"
 prop_checkExit7 = verify checkExit "exit 'hello world'"
-checkExit = CommandCheck (Exactly "exit") (returnOrExit
-        (\c -> err c 2241 "The exit status can only be one integer 0-255. Use stdout for other data.")
-        (\c -> err c 2242 "Can only exit with status 0-255. Other data should be written to stdout/stderr."))
+-- Exit with a safe value.
+prop_checkExit8A = verifyCodes checkExit "#!/bin/sh\nexit 0" []
+prop_checkExit8B = verifyCodes checkExit "#!/bin/bash\nexit 0" []
+prop_checkExit8C = verifyCodes checkExit "#!/bin/dash\nexit 0" []
+prop_checkExit8D = verifyCodes checkExit "#!/bin/ksh\nexit 0" []
+prop_checkExit8E = verifyCodes checkExit "#!/bin/busybox sh\nexit 0" []
+-- Exit not-a-number. Not supported on any shell, but ksh treats it as 0.
+prop_checkExit9A = verifyCodes checkExit "#!/bin/sh\nexit asdf" [2242]
+prop_checkExit9B = verifyCodes checkExit "#!/bin/bash\nexit asdf" [2242]
+prop_checkExit9C = verifyCodes checkExit "#!/bin/dash\nexit asdf" [2242]
+prop_checkExit9D = verifyCodes checkExit "#!/bin/ksh\nexit adsf" [2242]
+prop_checkExit9E = verifyCodes checkExit "#!/bin/busybox sh\nexit asdf" [2242]
+-- Exit negative. Dash and Busybox error. Bash and Ksh wrap.
+prop_checkExit10A = verifyCodes checkExit "#!/bin/sh\nexit -1" [3426]
+prop_checkExit10B = verifyCodes checkExit "#!/bin/bash\nexit -1" [2340]
+prop_checkExit10C = verifyCodes checkExit "#!/bin/dash\nexit -1" [2339]
+prop_checkExit10D = verifyCodes checkExit "#!/bin/ksh\nexit -1" [2340]
+prop_checkExit10E = verifyCodes checkExit "#!/bin/busybox sh\nexit -1" [2339]
+-- Return out-of-bounds. They all wrap.
+prop_checkExit11A = verifyCodes checkExit "#!/bin/sh\nexit 1000" [3426]
+prop_checkExit11B = verifyCodes checkExit "#!/bin/bash\nexit 1000" [2340]
+prop_checkExit11C = verifyCodes checkExit "#!/bin/dash\nexit 1000" [2340]
+prop_checkExit11D = verifyCodes checkExit "#!/bin/ksh\nexit 1000" [2340]
+prop_checkExit11E = verifyCodes checkExit "#!/bin/busybox sh\nexit 1000" [2340]
+checkExit = CommandCheck (Exactly "exit") (returnOrExit True)
 
-returnOrExit multi invalid = (f . arguments)
+returnOrExit :: Bool -> Token -> Analysis
+returnOrExit isExit cmd =
+    case arguments cmd of
+        (first:second:_) ->
+            if isExit
+            then err (getId first) 2241 "The exit status can only be one integer 0-255. Use stdout for other data."
+            else err (getId first) 2151 "Only one integer 0-255 can be returned. Use stdout for other data."
+        [] -> return ()
+        [arg] -> do
+            shell <- asks shellType
+            let id = getId arg
+            let returnRange =
+                    case shell of
+                        Sh -> "0-255"
+                        Bash -> "0-255"
+                        BusyboxSh -> "0-255"
+                        Ksh -> "an integer"
+                        Dash -> "an integer" -- a positive one, at that
+
+            let (isNegative, isOutOfRange, isNaN) = properties arg
+            -- These cases have strong overlap, so order matters.
+            case shell of
+                _ | isNaN ->
+                    if isExit
+                    then err id 2242 "Can only exit with status 0-255. Other data should be written to stdout/stderr."
+                    else err id 2152 $ "Can only return " ++ returnRange ++ ". Other data should be written to stdout."
+
+                Sh        | isNegative || isOutOfRange -> err id 3426 "Return/exit values outside 0-255 are undefined in POSIX sh."
+                Dash      | isNegative -> err id 2339 "Dash does not wrap negative return/exit values. Use a positive integer."
+                BusyboxSh | isNegative -> err id 2339 "Busybox does not wrap negative return/exit values. Use a positive integer."
+
+                _ | isExit && isOutOfRange -> warn id 2340 "Exit codes wrap to the range of 0-255. Prefer a canonical exit code."
+
+                Bash | isOutOfRange -> warn id 2341 "Bash wraps return codes to the range 0-255. Prefer a canonical return code."
+                BusyboxSh | isOutOfRange -> warn id 2341 "Busybox wraps return codes to the range 0-255. Prefer a canonical return code."
+
+                _ -> return ()
   where
-    f (first:second:_) =
-        multi (getId first)
-    f [value] =
-        when (isInvalid $ literal value) $
-            invalid (getId value)
-    f _ = return ()
-
-    isInvalid s = null s || any (not . isDigit) s || length s > 5
-        || let value = (read s :: Integer) in value > 255
+    properties :: Token -> (Bool, Bool, Bool) -- Return whether token (isNegative, isOutOfRange (0-256), isNaN)
+    properties t =
+        case literal t of
+            '-':s | all isDigit s -> (True, True, False)
+            s | all isDigit s -> (False, (read s :: Integer) >= 256, False)
+            _ -> (False, False, True)
 
     literal token = runIdentity $ getLiteralStringExt lit token
     lit (T_DollarBraced {}) = return "0"
@@ -961,6 +1072,13 @@ prop_checkFindWithoutPath5 = verifyNot checkFindWithoutPath "find -O3 ."
 prop_checkFindWithoutPath6 = verifyNot checkFindWithoutPath "find -D exec ."
 prop_checkFindWithoutPath7 = verifyNot checkFindWithoutPath "find --help"
 prop_checkFindWithoutPath8 = verifyNot checkFindWithoutPath "find -Hx . -print"
+prop_checkFindWithoutPath9 = verifyNot checkFindWithoutPath "find -files0-from - < file"
+prop_checkFindWithoutPath10 = verifyNot checkFindWithoutPath "find -files0-from 'paths list.nul' -print"
+prop_checkFindWithoutPath11 = verifyNot checkFindWithoutPath "find -L '-files0-from' \"$paths\" -print"
+prop_checkFindWithoutPath12 = verify checkFindWithoutPath "find -L"
+prop_checkFindWithoutPath13 = verify checkFindWithoutPath "find -L -files0-from"
+prop_checkFindWithoutPath14 = verify checkFindWithoutPath "find -name '-files0-from' -print"
+prop_checkFindWithoutPath15 = verify checkFindWithoutPath "find -exec echo -files0-from {} \\;"
 checkFindWithoutPath = CommandCheck (Basename "find") f
   where
     f t@(T_SimpleCommand _ _ (cmd:args)) =
@@ -971,9 +1089,11 @@ checkFindWithoutPath = CommandCheck (Basename "find") f
     -- after the path, as well as multiple non-flag arguments that are not the
     -- path. We assume that all the pre-path flags are single characters from a
     -- list of GNU and macOS flags.
-    hasPath (first:rest) =
-        let flag = getLiteralStringDef "___" first in
-            not ("-" `isPrefixOf` flag) || isLeadingFlag flag && hasPath rest
+    hasPath (first:rest)
+        | flag == "-files0-from" = not (null rest)
+        | otherwise = not ("-" `isPrefixOf` flag) || isLeadingFlag flag && hasPath rest
+      where
+        flag = getLiteralStringDef "___" first
     hasPath [] = False
     isLeadingFlag flag = length flag <= 2 || all (`elem` leadingFlagChars) flag
     leadingFlagChars="-EHLPXdfsxO0123456789"
@@ -1150,31 +1270,75 @@ prop_checkCatastrophicRm10 = verifyNot checkCatastrophicRm "rm -r \"${DIR}\"/{.g
 prop_checkCatastrophicRm11 = verify checkCatastrophicRm "rm -r /{bin,sbin}/$exec"
 prop_checkCatastrophicRm12 = verify checkCatastrophicRm "rm -r /{{usr,},{bin,sbin}}/$exec"
 prop_checkCatastrophicRm13 = verifyNot checkCatastrophicRm "rm -r /{{a,b},{c,d}}/$exec"
-prop_checkCatastrophicRmA = verify checkCatastrophicRm "rm -rf /usr /lib/nvidia-current/xorg/xorg"
-prop_checkCatastrophicRmB = verify checkCatastrophicRm "rm -rf \"$STEAMROOT/\"*"
-checkCatastrophicRm = CommandCheck (Basename "rm") $ \t ->
-    when (isRecursive t) $
-        mapM_ (mapM_ checkWord . braceExpand) $ arguments t
+prop_checkCatastrophicRm13A= verify checkCatastrophicRm "rm -rf /usr /lib/nvidia-current/xorg/xorg"
+prop_checkCatastrophicRm13B= verify checkCatastrophicRm "rm -rf \"$STEAMROOT/\"*"
+prop_checkCatastrophicRm13C= verify checkCatastrophicRm "rm -rf /boot/*"
+prop_checkCatastrophicRm14 = verify checkCatastrophicRm "rm -rf /./etc"
+prop_checkCatastrophicRm15 = verify checkCatastrophicRm "rm -rf /etc/../etc"
+prop_checkCatastrophicRm16 = verifyNot checkCatastrophicRm "rm -rf /usr/local/../etc"
+prop_checkCatastrophicRm17 = verify checkCatastrophicRm "rm -rf /etc/.."
+prop_checkCatastrophicRm18 = verify checkCatastrophicRm "rm -rf /./etc/*"
+prop_checkCatastrophicRm19 = verifyNot checkCatastrophicRm "rm -rf /etc/*/../foo"
+prop_checkCatastrophicRm20 = verify checkCatastrophicRm "rm -rf \"$x/../etc\""
+prop_checkCatastrophicRm21 = verifyNot checkCatastrophicRm "rm -rf ../etc"
+prop_checkCatastrophicRm22 = verifyNot checkCatastrophicRm "rm -rf foo/../etc"
+prop_checkCatastrophicRm23 = verify checkCatastrophicRm "rm -rf /etc/./"
+prop_checkCatastrophicRm24 = verify checkCatastrophicRm "rm -rf /*/../etc/"
+prop_checkCatastrophicRm25 = verifyNot checkCatastrophicRm "rm -rf /etc/*/../etc"
+prop_checkCatastrophicRm26 = verifyNot checkCatastrophicRm "rm -rf /usr/*/../local/etc"
+prop_checkCatastrophicRm27 = verify checkCatastrophicRm "rm /bin/*"
+prop_checkCatastrophicRm28 = verifyNot checkCatastrophicRm "rm /bin"
+prop_checkCatastrophicRm29 = verifyNot checkCatastrophicRm "rm '/bin/*'"
+prop_checkCatastrophicRm30 = verifyNot checkCatastrophicRm "rm /home/$foo"
+prop_checkCatastrophicRm31 = verify checkCatastrophicRm "rm /home/*$foo*"
+checkCatastrophicRm = CommandCheck (Basename "rm") $ \t -> do
+    let recursive = isRecursive t
+    mapM_ (mapM_ (checkWord recursive) . braceExpand) $ arguments t
   where
     isRecursive = any ((`elem` ["r", "R", "recursive"]) . snd) . getAllFlags
 
-    checkWord token =
-        case getLiteralString token of
+    checkWord recursive token =
+      when (recursive || isGlob token) $
+        case getGlobOrLiteralString token of
             Just str ->
                 when (fixPath str `elem` importantPaths) $
                     warn (getId token) 2114 "Warning: deletes a system directory."
-            Nothing ->
-                checkWord' token
+            Nothing -> checkWord' recursive token
 
-    checkWord' token = sequence_ $ do
+    checkWord' recursive token = sequence_ $ do
         filename <- getPotentialPath token
         let path = fixPath filename
-        return . when (path `elem` importantPaths) $
+        return . when (path `elem` importantPaths && (recursive || isGlob token)) $
             warn (getId token) 2115 $ "Use \"${var:?}\" to ensure this never expands to " ++ path ++ " ."
 
     fixPath filename =
         let normalized = skipRepeating '/' . skipRepeating '*' $ filename in
-            if normalized == "/" then normalized else stripTrailing '/' normalized
+            if normalized == "/" then normalized else
+                canonicalize $ stripTrailing '/' normalized
+
+    -- Lexically resolve "." and ".." components so that e.g. "/./etc",
+    -- "/etc/../etc" and "/*/../etc" are recognized. A ".." pops the nearest
+    -- previous segment, glob or concrete: "/*" expands to top-level entries
+    -- "/name", so "/name/../etc" is exactly "/etc". Only a leading ".." of a
+    -- relative path survives, since there is nothing above it to pop.
+    canonicalize path =
+        case resolve [] $ splitPath path of
+            [""] | "/" `isPrefixOf` path -> "/"
+            resolved -> intercalate "/" resolved
+      where
+        splitPath s =
+            case break (== '/') s of
+                (seg, '/':rest) -> seg : splitPath rest
+                (seg, _) -> [seg]
+        resolve done [] = reverse done
+        resolve done (seg:rest)
+            | seg == "." = resolve done rest
+            | seg == ".." =
+                case done of
+                    top:d | top /= ".." && top /= "" -> resolve d rest
+                    "":_ -> resolve done rest
+                    _ -> resolve (seg:done) rest
+            | otherwise = resolve (seg:done) rest
 
     getPotentialPath = getLiteralStringExt f
       where
@@ -1193,8 +1357,10 @@ checkCatastrophicRm = CommandCheck (Basename "rm") $ \t ->
         go a r = a : case r of b:rest | b == c && a == b -> rest; _ -> r
 
     paths = [
-        "", "/bin", "/etc", "/home", "/mnt", "/usr", "/usr/share", "/usr/local",
-        "/var", "/lib", "/dev", "/media", "/boot", "/lib64", "/usr/bin"
+        "", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib64", "/media",
+        "/mnt", "/opt", "/proc", "/root", "/run", "/sbin", "/srv", "/sys", "/usr",
+        "/usr/bin", "/usr/include", "/usr/lib", "/usr/libexec", "/usr/lib64",
+        "/usr/local", "/usr/sbin", "/usr/share", "/var"
         ]
     importantPaths = filter (not . null) $
         ["", "/", "/*", "/*/*"] >>= (\x -> map (++x) paths)

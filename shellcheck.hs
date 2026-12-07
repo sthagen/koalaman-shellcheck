@@ -104,7 +104,7 @@ options = [
     Option "e" ["exclude"]
         (ReqArg (Flag "exclude") "CODE1,CODE2..") "Exclude types of warnings",
     Option "" ["extended-analysis"]
-        (ReqArg (Flag "extended-analysis") "bool") "Perform dataflow analysis (default true)",
+        (ReqArg (Flag "extended-analysis") "mode") "Perform dataflow analysis: true|local|false (default true; local treats sourced files as boundaries)",
     Option "f" ["format"]
         (ReqArg (Flag "format") "FORMAT") $
         "Output format (" ++ formatList ++ ")",
@@ -122,8 +122,8 @@ options = [
         (ReqArg (Flag "source-path") "SOURCEPATHS")
         "Specify path when looking for sourced files (\"SCRIPTDIR\" for script's dir)",
     Option "s" ["shell"]
-        (ReqArg (Flag "shell") "SHELLNAME")
-        "Specify dialect (sh, bash, dash, ksh, busybox)",
+        (ReqArg (Flag "shell") "SHELLNAME") $
+        "Specify dialect (" ++ intercalate ", " supportedShellDialects ++ ")",
     Option "S" ["severity"]
         (ReqArg (Flag "severity") "SEVERITY")
         "Minimum severity of errors to consider (error, warning, info, style)",
@@ -244,9 +244,12 @@ process flags files = do
             throwError SupportFailure
         Just f -> ExceptT $ fmap Right f
 
-    sys <- lift $ ioInterface options allFiles
-
-    lift $ runFormatter sys formatter options allFiles
+    lift $ do
+        rcReadFailed <- newIORef False
+        sys <- ioInterface options allFiles (writeIORef rcReadFailed True)
+        status <- runFormatter sys formatter options allFiles
+        failed <- readIORef rcReadFailed
+        return $ if failed then RuntimeException else status
 
   where
     readFilesFrom :: FilePath -> ExceptT Status IO [FilePath]
@@ -336,6 +339,7 @@ parseOption flag options =
     case flag of
         Flag "shell" str ->
             fromMaybe (die $ "Unknown shell: " ++ str) $ do
+                guard $ str `elem` supportedShellDialects
                 shell <- shellForExecutable str
                 return $ return options {
                             checkSpec = (checkSpec options) {
@@ -430,15 +434,23 @@ parseOption flag options =
                 rcfile = Just str
             }
 
-        Flag "enable" value ->
-            let cs = checkSpec options in return options {
+        Flag "enable" value -> do
+            let checks = filter (not . null) $ split ',' value
+            let supported = map cdName ShellCheck.Analyzer.optionalChecks
+            let unknown = filter (\name -> name /= "all" && name `notElem` supported) checks
+            unless (null unknown) $ do
+                printErr $ "Unrecognized optional checks: " ++ intercalate ", " unknown
+                printErr "Supported checks: see `shellcheck --list-optional` (or 'all')"
+                throwError SupportFailure
+            let cs = checkSpec options
+            return options {
                 checkSpec = cs {
-                    csOptionalChecks = (csOptionalChecks cs) ++ split ',' value
+                    csOptionalChecks = (csOptionalChecks cs) ++ checks
                 }
             }
 
         Flag "extended-analysis" str -> do
-            value <- parseBool str
+            value <- parseExtendedAnalysis str
             return options {
                 checkSpec = (checkSpec options) {
                     csExtendedAnalysis = Just value
@@ -473,8 +485,21 @@ parseOption flag options =
                 printErr $ "Invalid boolean, expected true/false: " ++ str
                 throwError SyntaxFailure
 
-ioInterface :: Options -> [FilePath] -> IO (SystemInterface IO)
-ioInterface options files = do
+    parseExtendedAnalysis str =
+        case str of
+            -- Legacy values
+            "true" -> return ExtendedAnalysisFull
+            "false" -> return ExtendedAnalysisNone
+            -- New values
+            "full" -> return ExtendedAnalysisFull
+            "local" -> return ExtendedAnalysisLocal
+            "none" -> return ExtendedAnalysisNone
+            _ -> do
+                printErr $ "Invalid extended-analysis value, expected full/local/none (or historical true=full, false=none): " ++ str
+                throwError SyntaxFailure
+
+ioInterface :: Options -> [FilePath] -> IO () -> IO (SystemInterface IO)
+ioInterface options files onRcReadFailure = do
     inputs <- mapM normalize files
     cache <- newIORef emptyCache
     configCache <- newIORef ("", Nothing)
@@ -554,9 +579,10 @@ ioInterface options files = do
                 if path == "/"
                   then return result
                   else do
-                    result <- readConfig file
-                    when (isNothing result) $
+                    result <- readConfig doesFileExist onRcReadFailure file
+                    when (isNothing result) $ do
                         hPutStrLn stderr $ "Warning: unable to read --rcfile " ++ file
+                        onRcReadFailure
                     writeIORef cache ("/", result)
                     return result
 
@@ -617,7 +643,7 @@ ioInterface options files = do
             | otherwise = dir ++ "/"
 
         collectDirConfigs dir = do
-            current <- readConfig (dir </> ".editorconfig")
+            current <- readConfig doesFileExist (return ()) (dir </> ".editorconfig")
             let isRoot = maybe False (isEditorConfigRoot . snd) current
                 next = takeDirectory dir
             rest <- if next /= dir && not isRoot
@@ -630,16 +656,26 @@ ioInterface options files = do
                         `catch` ((const $ return "") :: IOException -> IO FilePath)
             if null path
               then return []
-              else maybeToList <$> readConfig path
+              else maybeToList <$> readConfig doesFileExist (return ()) path
 
     findConfig paths =
         case paths of
             (file:rest) -> do
-                contents <- readConfig file
+                contents <- readConfig rcFileExists onRcReadFailure file
                 if isJust contents
                   then return contents
                   else findConfig rest
             [] -> return Nothing
+
+    -- A dangling symlink is a configured path even though its target is absent.
+    rcFileExists file = do
+        exists <- doesFileExist file
+        if exists
+          then return True
+          else do
+            link <- pathIsSymbolicLink file `catch`
+                ((const $ return False) :: IOException -> IO Bool)
+            if link then not <$> doesDirectoryExist file else return False
 
     -- Get a list of candidate filenames. This includes .shellcheckrc
     -- in all parent directories, plus the user's home dir and xdg dir.
@@ -657,8 +693,8 @@ ioInterface options files = do
         xdg <- getXdgDirectory XdgConfig "shellcheckrc"
         return [home, xdg]
 
-    readConfig file = do
-        exists <- doesFileExist file
+    readConfig fileExists onReadFailure file = do
+        exists <- fileExists file
         if exists
           then do
             (contents, _) <- inputFile file `catch` handler file
@@ -669,6 +705,7 @@ ioInterface options files = do
         handler :: FilePath -> IOException -> IO (String, Bool)
         handler file err = do
             hPutStrLn stderr $ file ++ ": " ++ show err
+            onReadFailure
             return ("", True)
 
     andM a b arg = do
@@ -764,6 +801,8 @@ printOptional = do
     list = sortOn cdName ShellCheck.Analyzer.optionalChecks
     f item = do
         putStrLn $ "name:    " ++ cdName item
+        putStrLn $ "id:      " ++ intercalate ", " ["SC" ++ show n | n <- cdId item]
+        putStrLn $ "wiki:    " ++ intercalate ", " [ShellCheck.Formatter.TTY.wikiLink ++ "SC" ++ show n | n <- cdId item]
         putStrLn $ "desc:    " ++ cdDescription item
         putStrLn $ "example: " ++ cdPositive item
         putStrLn $ "fix:     " ++ cdNegative item

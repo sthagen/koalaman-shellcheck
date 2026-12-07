@@ -160,7 +160,7 @@ data CFStringPart =
   deriving (Eq, Ord, Show, Generic, NFData)
 
 -- The properties of a variable
-data CFVariableProp = CFVPExport | CFVPArray | CFVPAssociative | CFVPInteger
+data CFVariableProp = CFVPExport | CFVPArray | CFVPAssociative | CFVPInteger | CFVPReadonly
   deriving (Eq, Ord, Show, Generic, NFData)
 
 -- Options when generating CFG
@@ -168,7 +168,11 @@ data CFGParameters = CFGParameters {
     -- Whether the last element in a pipeline runs in the current shell
     cfLastpipe :: Bool,
     -- Whether all elements in a pipeline count towards the exit status
-    cfPipefail :: Bool
+    cfPipefail :: Bool,
+    -- Treat 'source'd files as data-flow boundaries: don't inline their
+    -- bodies into the CFG. Bounds memory when many inputs source a shared
+    -- tree (each includer would otherwise re-analyze the whole tree).
+    cfSourceAsBoundary :: Bool
 }
 
 data CFGResult = CFGResult {
@@ -270,10 +274,10 @@ prop_testRemoveStructural =
             [(Id 0, 3)]
             )
         after = (
-            [(1,s), (2,s), (4,s)],
-            [(1,2,CFEFlow), (2,4,CFEFlow)],
-            [(Id 0, (2,2))],
-            [(Id 0, 2)]
+            [(1,s), (3,s), (4,s)],
+            [(1,3,CFEFlow), (3,4,CFEFlow)],
+            [(Id 0, (3,3))],
+            [(Id 0, 3)]
             )
     in after == removeUnnecessaryStructuralNodes before
 
@@ -293,20 +297,19 @@ removeUnnecessaryStructuralNodes (nodes, edges, mapping, association) =
         )
   where
     regularEdges = filter isRegularEdge edges
-    inDegree = counter $ map (\(from,to,_) -> from) regularEdges
-    outDegree = counter $ map (\(from,to,_) -> to) regularEdges
+    inDegree = counter $ map (\(from,to,_) -> to) regularEdges
+    outDegree = counter $ map (\(from,to,_) -> from) regularEdges
     structuralNodes = S.fromList [node | (node, CFStructuralNode) <- nodes]
     candidateNodes = S.filter isLinear structuralNodes
     edgesToCollapse = S.fromList $ filter filterEdges regularEdges
 
     remapping :: M.Map Node Node
-    remapping = M.fromList $ map orderEdge $ S.toList edgesToCollapse
+    remapping = M.fromList $ map (\(a,b,_) -> (a,b)) $ S.toList edgesToCollapse
     recursiveRemapping = M.mapWithKey (\c _ -> recursiveLookup remapping c) remapping
 
     filterEdges (a,b,_) =
         a `S.member` candidateNodes && b `S.member` candidateNodes
 
-    orderEdge (a,b,_) = if a < b then (b,a) else (a,b)
     counter = M.fromListWith (+) . map (\key -> (key, 1))
     isRegularEdge (_, _, CFEFlow) = True
     isRegularEdge _ = False
@@ -576,16 +579,9 @@ build t = do
 
         T_Assignment {} -> buildAssignment Nothing t
 
-        T_Backgrounded id body -> do
-            start <- newStructuralNode
-            fork <- subshell id "backgrounding '&'" $ build body
-            pid <- newNodeRange $ CFSetBackgroundPid id
-            status <- newNodeRange $ CFSetExitCode id
+        T_Backgrounded id body -> buildBackground id "backgrounding '&'" body
 
-            linkRange start fork
-            -- Add a join from the fork to warn about variable changes
-            linkRangeAs CFEFalseFlow fork pid
-            linkRanges [start, pid, status]
+        T_KshCoprocess id body -> buildBackground id "backgrounding '|&'" body
 
         T_Backticked id body ->
             subshell id "`..` expansion" $ sequentially body
@@ -612,58 +608,54 @@ build t = do
 
         T_CaseExpression id t list@(hd:tl) -> do
             start <- newStructuralNode
-            token <- build t
-            branches <- mapM buildBranch (hd NE.:| tl)
             end <- newStructuralNode
+            token <- build t
+            branches <- mapM (buildBranch end) (hd NE.:| tl)
 
-            let neighbors = zip (NE.toList branches) $ NE.tail branches
-            let (_, firstCond, _) = NE.head branches
-            let (_, lastCond, lastBody) = NE.last branches
+            let neighbors = zip (NE.toList branches) $ (NE.tail branches ++ [(end, end, undefined, undefined)])
+            let (firstCond, _, _, _) = NE.head branches
 
             linkRange start token
             linkRange token firstCond
-            mapM_ (uncurry $ linkBranch end) neighbors
-            linkRange lastBody end
-
-            unless (any hasCatchAll list) $
-                -- There's no *) branch, so assume we can fall through
-                void $ linkRange token end
+            mapM_ (uncurry linkBranch) neighbors
 
             return $ spanRange start end
 
           where
-            -- for a | b | c, evaluate each in turn and allow short circuiting
-            buildCond list = do
-                start <- newStructuralNode
-                conds <- mapM build list
-                end <- newStructuralNode
-                linkRanges (start:conds)
-                mapM_ (`linkRange` end) conds
-                return $ spanRange start end
-
-            buildBranch (typ, cond, body) = do
-                c <- buildCond cond
-                b <- sequentially body
-                linkRange c b
-                return (typ, c, b)
-
-            linkBranch end (typ, cond, body) (_, nextCond, nextBody) = do
-                -- Failure case
-                linkRange cond nextCond
-                -- After body
+            buildBranch end (typ, cond, body) = do
+                bodyNode <- sequentially body
+                condNode <- buildCond bodyNode cond
+                nextCondNode <- newStructuralNode
+                nextBodyNode <- newStructuralNode
                 case typ of
-                    CaseBreak -> linkRange body end
-                    CaseFallThrough -> linkRange body nextBody
-                    CaseContinue -> linkRange body nextCond
+                    CaseBreak -> linkRange bodyNode end
+                    CaseFallThrough -> linkRange bodyNode nextBodyNode
+                    CaseContinue -> linkRange bodyNode nextCondNode
+                linkRange condNode nextCondNode
+                return (condNode, bodyNode, nextCondNode, nextBodyNode)
 
-            -- Find a *) if any
+            -- for a | b | c, evaluate each in turn and allow short circuiting
+            buildCond _ [] = newStructuralNode
+            buildCond body (alt:rest) = do
+                altNode <- build alt
+                linkRange altNode body
 
-            hasCatchAll (_,cond,_) = any isCatchAll cond
-            isCatchAll c = fromMaybe False $ do
-                pg <- wordToExactPseudoGlob c
-                return $ pg `pseudoGlobIsSuperSetof` [PGMany]
+                let isCatchAll = fromMaybe False $ do
+                        pg <- wordToExactPseudoGlob alt
+                        return $ pg `pseudoGlobIsSuperSetof` [PGMany]
 
-        T_Condition id _ op -> do
+                nextNode <- buildCond body rest
+                unless isCatchAll $
+                    void $ linkRange altNode nextNode
+
+                return $ spanRange altNode nextNode
+
+            linkBranch (cond, body, nextCond, nextBody) (cond2, body2, nextCond2, nextBody2) = do
+                linkRange nextCond cond2
+                linkRange nextBody body2
+
+
+        T_Condition id _ _ op -> do
             cond <- build op
             status <- newNodeRange $ CFSetExitCode id
             linkRange cond status
@@ -871,11 +863,19 @@ build t = do
 
         T_SourceCommand _ originalCommand inlinedSource -> do
             cmd <- build originalCommand
-            end <- newStructuralNode
-            inline <- withReturn end $ build inlinedSource
-            linkRange cmd inline
-            linkRange inline end
-            return $ spanRange cmd inline
+            sourceAsBoundary <- reader $ cfSourceAsBoundary . cfParameters
+            if sourceAsBoundary
+              then
+                -- Data-flow boundary: do not inline the sourced body into the CFG.
+                -- Functions/vars it defines become opaque here; the file is
+                -- analyzed on its own when it is itself an input.
+                return cmd
+              else do
+                end <- newStructuralNode
+                inline <- withReturn end $ build inlinedSource
+                linkRange cmd inline
+                linkRange inline end
+                return $ spanRange cmd inline
 
         T_Subshell id body -> do
             main <- subshell id "explicit (..) subshell" $ sequentially body
@@ -899,6 +899,17 @@ build t = do
             none
 
 --  Still in `where` clause
+    buildBackground id reason body = do
+        start <- newStructuralNode
+        fork <- subshell id reason $ build body
+        pid <- newNodeRange $ CFSetBackgroundPid id
+        status <- newNodeRange $ CFSetExitCode id
+
+        linkRange start fork
+        -- Add a join from the fork to warn about variable changes
+        linkRangeAs CFEFalseFlow fork pid
+        linkRanges [start, pid, status]
+
     forInHelper id name words body = do
         entry <- newStructuralNode
         expansion <- sequentially words
@@ -928,7 +939,7 @@ build t = do
         linkRange condRange end
 
 
-handleCommand cmd vars args literalCmd = do
+handleCommand simpleCmdToken vars args literalCmd = do
     -- TODO: Handle assignments in declaring commands
 
     case literalCmd of
@@ -939,6 +950,7 @@ handleCommand cmd vars args literalCmd = do
         Just "declare" -> handleDeclare args
         Just "local" -> handleDeclare args
         Just "typeset" -> handleDeclare args
+        Just "readonly" -> handleDeclare args
 
         Just "printf" -> regularExpansionWithStatus vars args $ handlePrintf args
         Just "wait" -> regularExpansionWithStatus vars args $ handleWait args
@@ -958,16 +970,16 @@ handleCommand cmd vars args literalCmd = do
             case args of
                 _ NE.:| [] -> regular
                 (_ NE.:| newcmd:newargs) ->
-                    handleCommand newcmd vars (newcmd NE.:| newargs) $ getLiteralString newcmd
+                    handleCommand simpleCmdToken vars (newcmd NE.:| newargs) $ getLiteralString newcmd
         Just "command" ->
             case args of
                 _ NE.:| [] -> regular
                 (_ NE.:| newcmd:newargs) ->
-                    handleOthers (getId newcmd) vars (newcmd NE.:| newargs) $ getLiteralString newcmd
+                    handleOthers (getId simpleCmdToken) vars (newcmd NE.:| newargs) $ getLiteralString newcmd
         _ -> regular
 
   where
-    regular = handleOthers (getId cmd) vars args literalCmd
+    regular = handleOthers (getId simpleCmdToken) vars args literalCmd
     handleExit = do
         exitNode <- reader cfExitTarget
         case exitNode of
@@ -991,7 +1003,7 @@ handleCommand cmd vars args literalCmd = do
                 unreachable <- newNode CFUnreachable
                 return $ Range ret unreachable
 
-    handleUnset (cmd NE.:| args) = do
+    handleUnset (_ NE.:| args) = do
         case () of
                 _ | "n" `elem` flagNames -> unsetWith CFUndefineNameref
                 _ | "v" `elem` flagNames -> unsetWith CFUndefineVariable
@@ -1010,7 +1022,7 @@ handleCommand cmd vars args literalCmd = do
 
     variableAssignRegex = mkRegex "^([_a-zA-Z][_a-zA-Z0-9]*)="
 
-    handleDeclare (cmd NE.:| args) = do
+    handleDeclare (_ NE.:| args) = do
         isFunc <- asks cfIsFunction
         -- This is a bit of a kludge: we don't have great support for things like
         -- 'declare -i x=$x' so do one round with declare x=$x, followed by declare -i x
@@ -1019,7 +1031,7 @@ handleCommand cmd vars args literalCmd = do
         assignments <- newNodeRange $ CFApplyEffects assignments
         addedProps <- if null added then newStructuralNode else newNodeRange $ CFApplyEffects added
         removedProps <- if null removed then newStructuralNode else newNodeRange $ CFApplyEffects removed
-        result <- newNodeRange $ CFSetExitCode (getId cmd)
+        result <- newNodeRange $ CFSetExitCode (getId simpleCmdToken)
         linkRanges [before, assignments, addedProps, removedProps, result]
       where
         opts = map fst $ getGenericOpts args
@@ -1029,23 +1041,28 @@ handleCommand cmd vars args literalCmd = do
         func = "f" `elem` opts || "F" `elem` opts
         global = "g" `elem` opts
         export = "x" `elem` opts
+        -- 'readonly' is like 'declare -r', except it doesn't make variables local
+        isReadonlyCommand = literalCmd == Just "readonly"
+        readonly = "r" `elem` opts || isReadonlyCommand
         writer isFunc =
             case () of
                 _ | global -> CFWriteGlobal
-                _ | isFunc -> CFWriteLocal
+                _ | isFunc && not isReadonlyCommand -> CFWriteLocal
                 _ -> CFWriteVariable
 
         scope isFunc =
             case () of
                 _ | global -> Just GlobalScope
-                _ | isFunc -> Just LocalScope
+                _ | isFunc && not isReadonlyCommand -> Just LocalScope
                 _ -> Nothing
 
         addedProps = S.fromList $ concat $ [
             [ CFVPArray | array ],
             [ CFVPInteger | integer ],
             [ CFVPExport | export ],
-            [ CFVPAssociative | associative ]
+            [ CFVPAssociative | associative ],
+            -- 'readonly -f' and 'declare -rf' apply to functions, not variables
+            [ CFVPReadonly | readonly && not func ]
           ]
 
         removedProps = S.fromList $ concat $ [
@@ -1099,7 +1116,7 @@ handleCommand cmd vars args literalCmd = do
             in
                 concatMap (drop 1) plusses
 
-    handlePrintf (cmd NE.:| args) =
+    handlePrintf (_ NE.:| args) =
         newNodeRange $ CFApplyEffects $ maybeToList findVar
       where
         findVar = do
@@ -1108,7 +1125,7 @@ handleCommand cmd vars args literalCmd = do
             name <- getLiteralString arg
             return $ IdTagged (getId arg) $ CFWriteVariable name CFValueString
 
-    handleWait (cmd NE.:| args) =
+    handleWait (_ NE.:| args) =
         newNodeRange $ CFApplyEffects $ maybeToList findVar
       where
         findVar = do
@@ -1117,11 +1134,11 @@ handleCommand cmd vars args literalCmd = do
             name <- getLiteralString arg
             return $ IdTagged (getId arg) $ CFWriteVariable name CFValueInteger
 
-    handleMapfile (cmd NE.:| args) =
+    handleMapfile (_ NE.:| args) =
         newNodeRange $ CFApplyEffects [findVar]
       where
         findVar =
-            let (id, name) = fromMaybe (getId cmd, "MAPFILE") $ getFromArg `mplus` getFromFallback
+            let (id, name) = fromMaybe (getId simpleCmdToken, "MAPFILE") $ getFromArg `mplus` getFromFallback
             in IdTagged id $ CFWriteVariable name CFValueArray
 
         getFromArg = do
@@ -1137,7 +1154,7 @@ handleCommand cmd vars args literalCmd = do
             guard $ isVariableName name
             return (getId c, name)
 
-    handleRead (cmd NE.:| args) = newNodeRange $ CFApplyEffects main
+    handleRead (_ NE.:| args) = newNodeRange $ CFApplyEffects main
       where
         main = fromMaybe fallback $ do
             flags <- getGnuOpts flagsForRead args
@@ -1161,13 +1178,13 @@ handleCommand cmd vars args literalCmd = do
         fallback =
             let
                 names = reverse $ map fromJust $ takeWhile isJust $ map (\c -> sequence (getId c, getLiteralString c)) $ reverse args
-                namesOrDefault = if null names then [(getId cmd, "REPLY")] else names
+                namesOrDefault = if null names then [(getId simpleCmdToken, "REPLY")] else names
                 hasDashA = any (== "a") $ map fst $ getGenericOpts args
                 value = if hasDashA then CFValueArray else CFValueString
             in
                 map (\(id, name) -> IdTagged id $ CFWriteVariable name value) namesOrDefault
 
-    handleDEFINE (cmd NE.:| args) =
+    handleDEFINE (_ NE.:| args) =
         newNodeRange $ CFApplyEffects $ maybeToList findVar
       where
         findVar = do
@@ -1176,9 +1193,9 @@ handleCommand cmd vars args literalCmd = do
             guard $ isVariableName str
             return $ IdTagged (getId name) $ CFWriteVariable str CFValueString
 
-    handleOthers id vars args cmd =
+    handleOthers id vars args maybeName =
         regularExpansion vars (NE.toList args) $ do
-            exe <- newNodeRange $ CFExecuteCommand cmd
+            exe <- newNodeRange $ CFExecuteCommand maybeName
             status <- newNodeRange $ CFSetExitCode id
             linkRange exe status
 
@@ -1196,9 +1213,9 @@ handleCommand cmd vars args literalCmd = do
 
             linkRanges $ [args] ++ assignments ++ [exe] ++ dropAssignments
 
-    regularExpansionWithStatus vars args@(cmd NE.:| _) p = do
+    regularExpansionWithStatus vars args p = do
         initial <- regularExpansion vars (NE.toList args) p
-        status <- newNodeRange $ CFSetExitCode (getId cmd)
+        status <- newNodeRange $ CFSetExitCode (getId simpleCmdToken)
         linkRange initial status
 
 

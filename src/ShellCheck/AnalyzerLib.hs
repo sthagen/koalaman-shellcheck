@@ -116,7 +116,7 @@ data Parameters = Parameters {
 -- TODO: Cache results of common AST ops here
 data Cache = Cache {}
 
-data Scope = SubshellScope String | NoneScope deriving (Show, Eq)
+data Scope = SubshellScope String | FunctionScope | NoneScope deriving (Show, Eq)
 data StackData =
     StackScope Scope
     | StackScopeEnd
@@ -155,12 +155,16 @@ pScript s =
 
 -- For testing. If parsed, returns whether there are any comments
 producesComments :: Checker -> String -> Maybe Bool
-producesComments c s = do
+producesComments c s = fmap (not . null) $ runAndGetCodes c s
+
+-- If parsed, returns the list of codes
+runAndGetCodes :: Checker -> String -> Maybe [Integer]
+runAndGetCodes c s = do
         let pr = pScript s
         prRoot pr
         let spec = defaultSpec pr
         let params = makeParameters spec
-        return . not . null $ filterByAnnotation spec params $ runChecker params c
+        return . (sort . map (cCode . tcComment)) $ filterByAnnotation spec params $ runChecker params c
 
 makeComment :: Severity -> Id -> Code -> String -> TokenComment
 makeComment severity id code note =
@@ -203,10 +207,18 @@ makeCommentWithFix severity id code str fix =
         }
     in force withFix
 
+extendedAnalysisAnnotationToMode :: ExtendedAnalysisAnnotation -> ExtendedAnalysisMode
+extendedAnalysisAnnotationToMode m =
+    case m of
+        EAANone -> ExtendedAnalysisNone
+        EAALocal -> ExtendedAnalysisLocal
+        EAAFull -> ExtendedAnalysisFull
+
 -- makeParameters :: CheckSpec -> Parameters
 makeParameters spec = params
   where
-    extendedAnalysis = fromMaybe True $ msum [asExtendedAnalysis spec, getExtendedAnalysisDirective root]
+    extendedAnalysisMode = fromMaybe ExtendedAnalysisFull $
+        msum [asExtendedAnalysis spec, extendedAnalysisAnnotationToMode <$> getExtendedAnalysisDirective root]
     params = Parameters {
         rootNode = root,
         shellType = fromMaybe (determineShell (asFallbackShell spec) root) $ asShellType spec,
@@ -215,28 +227,23 @@ makeParameters spec = params
         hasNoglob = containsNoglob root,
         hasLastpipe =
             case shellType params of
-                Bash -> isOptionSet "lastpipe" root
+                Bash -> containsLastpipe root
                 Dash -> False
                 BusyboxSh -> False
                 Sh   -> False
                 Ksh  -> True,
         hasInheritErrexit =
             case shellType params of
-                Bash -> isOptionSet "inherit_errexit" root
+                -- POSIX mode enables inherit_errexit by default in Bash.
+                Bash -> containsInheritErrexit root || containsPosix root
                 Dash -> True
                 BusyboxSh -> True
                 Sh   -> True
                 Ksh  -> False,
-        hasPipefail =
-            case shellType params of
-                Bash -> isOptionSet "pipefail" root
-                Dash -> isOptionSet "pipefail" root
-                BusyboxSh -> isOptionSet "pipefail" root
-                Sh -> isOptionSet "pipefail" root
-                Ksh  -> isOptionSet "pipefail" root,
+        hasPipefail = containsPipefail root,
         hasExecfail =
             case shellType params of
-                Bash -> isOptionSet "execfail" root
+                Bash -> containsExecfail root
                 _ -> False,
         shellTypeSpecified = isJust (asShellType spec) || isJust (asFallbackShell spec),
         idMap = getTokenMap root,
@@ -244,59 +251,55 @@ makeParameters spec = params
         variableFlow = getVariableFlow params root,
         tokenPositions = asTokenPositions spec,
         cfgAnalysis = do
-            guard extendedAnalysis
+            guard $ extendedAnalysisMode /= ExtendedAnalysisNone
             return $ CF.analyzeControlFlow cfParams root
     }
     cfParams = CF.CFGParameters {
         CF.cfLastpipe = hasLastpipe params,
-        CF.cfPipefail = hasPipefail params
+        CF.cfPipefail = hasPipefail params,
+        -- In 'local' mode, sourced files are data-flow boundaries: their
+        -- bodies are not inlined into the CFG (bounds memory on large
+        -- mutually-sourcing trees). See CFG.cfSourceAsBoundary.
+        CF.cfSourceAsBoundary = extendedAnalysisMode == ExtendedAnalysisLocal
     }
     root = asScript spec
 
-
--- | detect e.g. 'set -o errexit' or 'set -e'
-isOptionSet' :: [Char] -> Char -> Token -> Bool
-isOptionSet' longOpt shortOpt root = isNothing $ doAnalysis (guard . not . isSetOption) root
+-- Detect shell option (`set -o errexit`, `shopt -o -s errexit`, `set -e`, `#!/bin/sh -e`)
+-- This is a hack that does not account for flow control, but helps disable certain warnings
+isOptionSet :: [Char] -> Maybe Char -> Token -> Bool
+isOptionSet longOpt shortOpt root = isNothing $ doAnalysis (guard . not . isSetOption) root
   where
+    shebangRegex c = mkRegex $ "[[:space:]]-[^-]*" ++ [c]
     isSetOption t =
         case t of
-            T_Script _ (T_Literal _ str) _ -> str `matches` re
-            T_SimpleCommand {}  ->
-                t `isUnqualifiedCommand` "set" &&
-                    (longOpt `elem` oversimplify t ||
-                        [shortOpt] `elem` map snd (getAllFlags t))
-            _ -> False
-    re = mkRegex $ "[[:space:]]-[^-]*" ++ [shortOpt]
+            T_Script _ (T_Literal _ str) _ | isJust shortOpt ->
+                str `matches` shebangRegex (fromJust shortOpt)
 
-containsAllexport = isOptionSet' "allexport" 'a'
--- Does this script mention 'set -e' anywhere?
--- Used as a hack to disable certain warnings.
-containsErrexit = isOptionSet' "errexit" 'e'
-containsNoglob = isOptionSet' "noglob" 'f'
-
-containsSetOption opt root = isNothing $ doAnalysis (guard . not . isPipefail) root
-  where
-    isPipefail t =
-        case t of
-            T_SimpleCommand {}  ->
-                t `isUnqualifiedCommand` "set" &&
-                    (opt `elem` oversimplify t ||
-                        "o" `elem` map snd (getAllFlags t))
+            T_SimpleCommand {}  -> fromMaybe False $ do
+                cmd <- getCommandName t
+                let flags = map snd $ getAllFlags t
+                let strings = oversimplify t
+                return $ case cmd of
+                    "set" ->
+                        (longOpt `elem` strings && "o" `elem` flags) ||
+                            isJust shortOpt && [fromJust shortOpt] `elem` flags
+                    "shopt" ->
+                        longOpt `elem` strings && "s" `elem` flags
+                    _ -> False
             _ -> False
 
-containsShopt shopt root =
-        isNothing $ doAnalysis (guard . not . isShoptLastPipe) root
-    where
-        isShoptLastPipe t =
-            case t of
-                T_SimpleCommand {}  ->
-                    t `isUnqualifiedCommand` "shopt" &&
-                        (shopt `elem` oversimplify t)
-                _ -> False
+containsErrexit = isOptionSet "errexit" (Just 'e')
+containsAllexport = isOptionSet "allexport" (Just 'a')
+containsNoglob = isOptionSet "noglob" (Just 'f')
+containsPipefail = isOptionSet "pipefail" Nothing
+containsLastpipe = isOptionSet "lastpipe" Nothing
+containsExecfail = isOptionSet "execfail" Nothing
+containsInheritErrexit = isOptionSet "inherit_errexit" Nothing
+containsPosix = isOptionSet "posix" Nothing
 
--- Does this script mention 'shopt -s $opt' or 'set -o $opt' anywhere?
-isOptionSet opt root = containsShopt opt root || containsSetOption opt root
 
+-- Make sure all shells in supportedShellDialects resolve with shellForExecutable
+prop_supportedShellsResolve = isJust $ sequence $ map shellForExecutable supportedShellDialects
 
 prop_determineShell0 = determineShellTest "#!/bin/sh" == Sh
 prop_determineShell1 = determineShellTest "#!/usr/bin/env ksh" == Ksh
@@ -315,14 +318,12 @@ prop_determineShell12 = determineShellTest "#!/bin/busybox ash" == BusyboxSh
 determineShellTest = determineShellTest' Nothing
 determineShellTest' fallbackShell = determineShell fallbackShell . fromJust . prRoot . pScript
 determineShell fallbackShell t = fromMaybe Bash $
-    shellForExecutable shellString `mplus` fallbackShell
+    getCandidate t `mplus` fallbackShell
   where
-    shellString = getCandidate t
-    getCandidate :: Token -> String
-    getCandidate t@T_Script {} = fromShebang t
-    getCandidate (T_Annotation _ annotations s) =
-        headOrDefault (fromShebang s) [s | ShellOverride s <- annotations]
-    fromShebang (T_Script _ (T_Literal _ s) _) = executableFromShebang s
+    getCandidate (T_Annotation _ annotations s) = fromScript annotations s
+    getCandidate s = fromScript [] s
+    fromScript annotations (T_Script _ (T_Literal _ s) _) =
+        shellFromAnnotations annotations (executableFromShebang s)
 
 -- Given a root node, make a map from Id to parent Token.
 -- This is used to populate parentMap in Parameters
@@ -515,9 +516,11 @@ leadType params t =
         T_DollarExpansion _ _  -> SubshellScope "$(..) expansion"
         T_Backticked _ _  -> SubshellScope "`..` expansion"
         T_Backgrounded _ _  -> SubshellScope "backgrounding &"
+        T_KshCoprocess _ _  -> SubshellScope "backgrounding |&"
         T_Subshell _ _  -> SubshellScope "(..) group"
         T_BatsTest {} -> SubshellScope "@bats test"
         T_CoProcBody _ _  -> SubshellScope "coproc"
+        T_Function {} -> FunctionScope
         T_Redirecting {}  ->
             if causesSubshell == Just True
             then SubshellScope "pipeline"
@@ -597,6 +600,20 @@ getModifiedVariables t =
                     return (place, t, str, DataString SourceChecked)
             _ -> Nothing
 
+
+-- Variables set by bats' run command
+getBatsRunVariables args =
+    [
+        ("status", DataString SourceInteger),
+        ("output", DataString SourceExternal),
+        ("lines", DataArray SourceExternal)
+    ] ++ if "--separate-stderr" `elem` opts then [
+        ("stderr", DataString SourceExternal),
+        ("stderr_lines", DataArray SourceExternal)
+    ] else []
+  where
+    opts = takeWhile (\s -> s == "!" || (s /= "--" && "-" `isPrefixOf` s)) $
+        map (fromMaybe "" . getLiteralString) args
 
 -- Consider 'export/declare -x' a reference, since it makes the var available
 getReferencedVariableCommand base@(T_SimpleCommand _ _ (T_NormalWord _ (T_Literal _ x:_):rest)) =
@@ -680,11 +697,14 @@ getModifiedVariableCommand base@(T_SimpleCommand id cmdPrefix (T_NormalWord _ (T
 
         "mapfile" -> maybeToList $ getMapfileArray base rest
         "readarray" -> maybeToList $ getMapfileArray base rest
+        "compgen" -> maybeToList $ getCompgenArray rest
 
         "DEFINE_boolean" -> maybeToList $ getFlagVariable rest
         "DEFINE_float" -> maybeToList $ getFlagVariable rest
         "DEFINE_integer" -> maybeToList $ getFlagVariable rest
         "DEFINE_string" -> maybeToList $ getFlagVariable rest
+
+        "run" -> [(base, base, name, value) | (name, value) <- getBatsRunVariables rest]
 
         _ -> []
   where
@@ -738,6 +758,14 @@ getModifiedVariableCommand base@(T_SimpleCommand id cmdPrefix (T_NormalWord _ (T
 
     getPrintfVariable list = getFlagAssignedVariable "v" (SourceFrom list) $ getBsdOpts "v:" list
     getWaitVariable   list = getFlagAssignedVariable "p" SourceInteger     $ return $ getGenericOpts list
+
+    -- compgen -V arr stores the completions in the array arr rather than printing them
+    getCompgenArray list = do
+        let flags = getGenericOpts list
+        (_, (_, value)) <- find ((== "V") . fst) flags
+        name <- getLiteralString value
+        guard $ isVariableName name
+        return (base, value, name, DataArray SourceExternal)
 
     getFlagAssignedVariable str dataSource maybeFlags = do
         flags <- maybeFlags
@@ -812,12 +840,6 @@ getReferencedVariables parents t =
             if isDereferencingBinaryOp op
             then concatMap (getIfReference t) [lhs, rhs]
             else []
-
-        T_BatsTest {} -> [ -- pretend @test references vars to avoid warnings
-            (t, t, "lines"),
-            (t, t, "status"),
-            (t, t, "output")
-            ]
 
         T_FdRedirect _ ('{':var) op -> -- {foo}>&- references and closes foo
             [(t, t, takeWhile (/= '}') var) | isClosingFileOp op]
@@ -950,6 +972,22 @@ isTestCommand t =
         T_Annotation _ _ t -> isTestCommand t
         T_Pipeline _ _ [t] -> isTestCommand t
         _ -> False
+
+-- Checks whether the current parent path is part of a condition
+isCondition (x NE.:| xs) = foldr go (const False) xs x
+  where
+    go _ _ T_BatsTest{} = True -- count anything in a @test as conditional
+    go parent go_rest child =
+        getId child `elem` map getId (getConditionChildren parent) || go_rest parent
+    getConditionChildren t =
+        case t of
+            T_AndIf _ left right -> [left]
+            T_OrIf id left right -> [left]
+            T_IfExpression id conditions elses -> concatMap (take 1 . reverse . fst) conditions
+            T_WhileExpression id c l -> take 1 . reverse $ c
+            T_UntilExpression id c l -> take 1 . reverse $ c
+            _ -> []
+
 
 return []
 runTests =  $( [| $(forAllProperties) (quickCheckWithResult (stdArgs { maxSuccess = 1 }) ) |])

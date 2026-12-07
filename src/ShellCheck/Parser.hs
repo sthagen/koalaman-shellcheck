@@ -169,14 +169,16 @@ data UserState = UserState {
     positionMap :: Map.Map Id (SourcePos, SourcePos),
     parseNotes :: [ParseNote],
     hereDocMap :: Map.Map Id [Token],
-    pendingHereDocs :: [HereDocContext]
+    pendingHereDocs :: [HereDocContext],
+    parseShellType :: Shell
 }
 initialUserState = UserState {
     lastId = Id $ -1,
     positionMap = Map.empty,
     parseNotes = [],
     hereDocMap = Map.empty,
-    pendingHereDocs = []
+    pendingHereDocs = [],
+    parseShellType = Bash
 }
 
 codeForParseNote (ParseNote _ _ _ code _) = code
@@ -695,8 +697,13 @@ readConditionContents single =
         return term
 
     readCondNot = do
+        notFollowedBy2 $ do
+            readEscaped $ string "!"
+            spacingOrLf
+            choice $ map (try . string) binaryTestOps
+
         start <- startSpan
-        char '!'
+        if single then void (try (readRegularOrEscaped (string "!"))) else void (char '!')
         id <- endSpan start
         spacingOrLf
         expr <- readCondExpr
@@ -947,6 +954,14 @@ prop_readCondition26 = isOk readScript "[[ foo ]]\\\n && bar"
 prop_readCondition27 = not $ isOk readConditionCommand "[[ x ]] foo"
 prop_readCondition28 = isOk readCondition "[[ x = [\"$1\"] ]]"
 prop_readCondition29 = isOk readCondition "[[ x = [*] ]]"
+prop_readCondition30 = isOk readCondition "[ \\! \\( -e foo -a -e bar \\) ]"
+prop_readCondition31 = isOk readCondition "[ '!' = $x ]"
+prop_readCondition32 = isOk readCondition "[ \"!\" = $x ]"
+prop_readCondition33 = isOk readCondition "[ \\! = $x ]"
+prop_readCondition34 = isWarning readCondition "[ !x = $x ]"
+prop_readCondition35 = isWarning readCondition "[ \\!x = $x ]"
+prop_readCondition36 = isWarning readCondition "[ '!'x = $x ]"
+prop_readCondition37 = isOk readCondition "[ '!' x = $x ]"
 
 readCondition = called "test expression" $ do
     opos <- getPosition
@@ -977,7 +992,8 @@ readCondition = called "test expression" $ do
     when (open == "[[" && close /= "]]") $ parseProblemAt cpos ErrorC 1033 "Test expression was opened with double [[ but closed with single ]. Make sure they match."
     when (open == "[" && close /= "]" ) $ parseProblemAt opos ErrorC 1034 "Test expression was opened with single [ but closed with double ]]. Make sure they match."
     spacing
-    return $ T_Condition id typ condition
+    let closeTyp = if close == "]" then SingleBracket else DoubleBracket
+    return $ T_Condition id typ closeTyp condition
 
 readAnnotationPrefix = do
     char '#'
@@ -995,6 +1011,21 @@ prop_readAnnotation8 = isOk readAnnotation "# shellcheck disable=all\n"
 prop_readAnnotation9 = isOk readAnnotation "# shellcheck source='foo bar' source-path=\"baz etc\"\n"
 prop_readAnnotation10 = isOk readAnnotation "# shellcheck disable='SC1234,SC2345' enable=\"foo\" shell='bash'\n"
 prop_readAnnotation11 = isOk (readAnnotationWithoutPrefix False) "external-sources='true'"
+prop_readAnnotation12 = isOk readAnnotation "# shellcheck disable=2034-2036\n"
+prop_readAnnotation13 = isOk readAnnotation "# shellcheck disable=all,SC2034\n"
+prop_readAnnotation14 = isNotOk readAnnotation "# shellcheck disable=foo\n"
+prop_readAnnotation15 = isNotOk readAnnotation "# shellcheck disable='foo'\n"
+prop_readAnnotation16 = isNotOk readAnnotation "# shellcheck disable=SC2034-x\n"
+-- #3425: an invalid disable value should blame the value, not a missing '='
+prop_readAnnotationBadDisableMessage =
+    "Unknown disable value 'foo'" `isInfixOf` rendered
+        && not ("Expected '=' after directive key" `isInfixOf` rendered)
+  where
+    rendered = case res of
+        Left err -> getStringFromParsec $ errorMessages err
+        Right _ -> ""
+    (res, _) = runIdentity $
+        runParser testEnvironment readAnnotation "-" "# shellcheck disable=foo\n"
 
 readAnnotation = called "shellcheck directive" $ do
     try readAnnotationPrefix
@@ -1023,7 +1054,19 @@ readAnnotationWithoutPrefix sandboxed = do
         key <- many1 (letter <|> char '-')
         char '=' <|> fail "Expected '=' after directive key"
         annotations <- case key of
-            "disable" -> plainOrQuoted $ readElement `sepBy` char ','
+            "disable" -> do
+                pos <- getPosition
+                str <- quoted (many1 anyChar)
+                    <|> many1 (letter <|> digit <|> char '-' <|> char ',')
+                    <|> return ""
+                parsed <- subParse pos
+                    (try (Just <$> (readElement `sepBy` char ',' <* eof))
+                        <|> return Nothing)
+                    str
+                case parsed of
+                    Just annotations -> return annotations
+                    Nothing -> fail ("Unknown disable value '" ++ str
+                        ++ "'. Expected a code like 'SC2000', or a range like 'SC2000-SC3000', or 'all'.")
               where
                 readElement = readRange <|> readAll
                 readAll = do
@@ -1062,10 +1105,13 @@ readAnnotationWithoutPrefix sandboxed = do
                 pos <- getPosition
                 value <- plainOrQuoted $ many1 letter
                 case value of
-                    "true" -> return [ExtendedAnalysis True]
-                    "false" -> return [ExtendedAnalysis False]
+                    "true" -> return [ExtendedAnalysis EAAFull]
+                    "false" -> return [ExtendedAnalysis EAANone]
+                    "full" -> return [ExtendedAnalysis EAAFull]
+                    "local" -> return [ExtendedAnalysis EAALocal]
+                    "none" -> return [ExtendedAnalysis EAANone]
                     _ -> do
-                        parseNoteAt pos ErrorC 1146 "Unknown extended-analysis value. Expected true/false."
+                        parseNoteAt pos ErrorC 1146 "Unknown extended-analysis value. Expected full/local/none (or true/false)."
                         return []
 
             "external-sources" -> do
@@ -2061,6 +2107,8 @@ readNewlineList =
                     "Unexpected start of line. If breaking lines, |/||/&& should be at the end of the previous one."
 readLineBreak = optional readNewlineList
 
+data BackgroundOperator = Ampersand | Coprocess
+
 prop_readSeparator1 = isWarning readScript "a &; b"
 prop_readSeparator2 = isOk readScript "a & b"
 prop_readSeparator3 = isWarning readScript "a &amp; b"
@@ -2070,7 +2118,7 @@ readSeparatorOp = do
     notFollowedBy2 (void g_AND_IF <|> void readCaseSeparator)
     notFollowedBy2 (string "&>")
     start <- getPosition
-    f <- try (do
+    f <- (Just Coprocess <$ readKshCoprocessOp) <|> try (do
                     pos <- getPosition
                     char '&'
                     optional $ choice [
@@ -2090,11 +2138,17 @@ readSeparatorOp = do
                     -- In case statements we might have foo & ;;
                     notFollowedBy2 $ char ';'
                     parseProblemAt pos ErrorC 1045 "It's not 'foo &; bar', just 'foo & bar'."
-                    return '&'
-            ) <|> char ';' <|> char '&'
+                    return $ Just Ampersand
+            ) <|> (Nothing <$ char ';') <|> (Just Ampersand <$ char '&')
     end <- getPosition
     spacing
     return (f, (start, end))
+
+-- In Ksh, |& terminates the preceding and-or list, like &.
+readKshCoprocessOp = do
+    shell <- parseShellType <$> getState
+    guard $ shell == Ksh
+    void $ try $ string "|&"
 
 readSequentialSep = void (g_Semi >> readLineBreak) <|> void readNewlineList
 readSeparator =
@@ -2107,7 +2161,7 @@ readSeparator =
             start <- getPosition
             readNewlineList
             end <- getPosition
-            return ('\n', (start, end))
+            return (Nothing, (start, end))
 
 prop_readSimpleCommand = isOk readSimpleCommand "echo test > file"
 prop_readSimpleCommand2 = isOk readSimpleCommand "cmd &> file"
@@ -2125,6 +2179,10 @@ prop_readSimpleCommand12 = isWarning readSimpleCommand "elsif foo"
 prop_readSimpleCommand13 = isWarning readSimpleCommand "ElseIf foo"
 prop_readSimpleCommand14 = isWarning readSimpleCommand "elseif[$i==2]"
 prop_readSimpleCommand15 = isWarning readSimpleCommand "trap 'foo\"bar' INT"
+prop_readSimpleCommand16 = isOk readSimpleCommand "builtin export foo=(bar baz)"
+prop_readSimpleCommand17 = isOk readSimpleCommand "builtin declare -a foo=(bar baz)"
+prop_readSimpleCommand18 = isNotOk readSimpleCommand "builtin echo foo=(bar baz)"
+prop_readSimpleCommand19 = isNotOk readSimpleCommand "echo export foo=(bar baz)"
 readSimpleCommand = called "simple command" $ do
     prefix <- option [] readCmdPrefix
     skipAnnotationAndWarn
@@ -2140,10 +2198,13 @@ readSimpleCommand = called "simple command" $ do
       Just cmd -> do
             validateCommand cmd
             -- We have to ignore possible parsing problems from the lookAhead parser
-            firstArgument <- ignoreProblemsOf . optionMaybe . try . lookAhead $ readCmdWord
+            -- Only look ahead after `builtin`: parsing every first argument twice doubles the work per nested $(..)
+            firstArgument <- if isCommand ["builtin"] cmd
+                then ignoreProblemsOf . optionMaybe . try . lookAhead $ readCmdWord
+                else return Nothing
             suffix <- option [] $ getParser readCmdSuffix
                     -- If `export` or other modifier commands are called with `builtin` we have to look at the first argument
-                    (if isCommand ["builtin"] cmd then fromMaybe cmd firstArgument else cmd) [
+                    (fromMaybe cmd firstArgument) [
                         (["declare", "export", "local", "readonly", "typeset"], readModifierSuffix),
                         (["time"], readTimeSuffix),
                         (["let"], readLetSuffix),
@@ -2354,6 +2415,14 @@ readTermOrNone = do
         return []
 
 prop_readTerm = isOk readTerm "time ( foo; bar; )"
+prop_readKshCoprocessAndOr =
+    case debugParse readScript "#!/bin/ksh\ntrue && echo data |& read -r -p record" of
+        Right (T_Annotation _ _ (T_Script _ _ [T_KshCoprocess _ (T_AndIf _ _ _), _])) -> True
+        _ -> False
+
+prop_readKshCoprocessBeforeClosingDelimiter =
+    isOk readScript "#!/bin/ksh\n{ true|& }"
+
 readTerm = do
     allspacing
     m <- readAndOr
@@ -2371,8 +2440,9 @@ readTerm = do
           <|>
             return [current]
       where
-        transformWithSeparator i '&' = T_Backgrounded i
-        transformWithSeparator i _  = id
+        transformWithSeparator i (Just Ampersand) = T_Backgrounded i
+        transformWithSeparator i (Just Coprocess) = T_KshCoprocess i
+        transformWithSeparator _ Nothing = id
 
 
 readPipeSequence = do
@@ -2392,6 +2462,7 @@ readPipeSequence = do
 
 readPipe = do
     notFollowedBy2 g_OR_IF
+    notFollowedBy2 readKshCoprocessOp
     start <- startSpan
     char '|'
     qualifier <- string "&" <|> return ""
@@ -3193,9 +3264,14 @@ prop_readShebang4 = isWarning readShebang "! /bin/sh"
 prop_readShebang5 = isWarning readShebang "\n#!/bin/sh"
 prop_readShebang6 = isWarning readShebang " # Copyright \n!#/bin/bash"
 prop_readShebang7 = isNotOk readShebang "# Copyright \nfoo\n#!/bin/bash"
+prop_readShebang8 = isWarning readShebang "#  !/bin/bash\n"
+prop_readShebang9 = isNotOk readShebang "#  !   Grave\n"
+prop_readShebang10 = isWarning readShebang "# Copyright\n# ! /bin/bash\n"
+prop_readShebang11 = isNotOk readShebang "# Some of the accent codes:\n#  !   Grave\n"
+prop_readShebang12 = isWarning readShebang "# Some of the accent codes:\n#  !   Grave\n#!/bin/bash\n"
 readShebang = do
     start <- startSpan
-    anyShebang <|> try readMissingBang <|> withHeader
+    anyShebang <|> try readMissingBang <|> try withHeader
     many linewhitespace
     str <- many $ noneOf "\r\n"
     id <- endSpan start
@@ -3226,6 +3302,8 @@ readShebang = do
         middlePos <- getPosition
         middleSpaces <- skipSpaces
         char '!'
+        -- Don't consider a comment like "#  ! Note" a shebang unless a path follows
+        when middleSpaces $ void ensurePathAhead
         when startSpaces $
             parseProblemAt startPos ErrorC 1114
                 "Remove leading spaces before the shebang."
@@ -3246,6 +3324,8 @@ readShebang = do
         ensurePathAhead
         parseProblemAt pos ErrorC 1113
             "Use #!, not just #, for the shebang."
+        -- Emit a warning, but don't consider a leading comment a valid shebang
+        fail ""
 
     ensurePathAhead = lookAhead $ do
         many linewhitespace
@@ -3291,10 +3371,12 @@ readConfigFile filename = do
             Just (file, str) -> readConfig file str
 
     readConfig filename contents = do
-        result <- lift $ runParserT readConfigKVs initialUserState filename contents
+        result <- lift $
+            runParserT (parseWithNotes readConfigKVs) initialUserState filename contents
         case result of
-            Right result ->
-                return result
+            Right (annotations, userState) -> do
+                mapM_ addParseNote (parseNotes userState)
+                return annotations
 
             Left err -> do
                 -- Report the error at its location in the config file
@@ -3357,13 +3439,19 @@ readScriptFile sourced = do
             annotationId <- endSpan annotationStart
             let shellAnnotationSpecified =
                     any (\x -> case x of ShellOverride {} -> True; _ -> False) annotations
-            shellFlagSpecified <- isJust <$> Mr.asks shellTypeOverride
-            let ignoreShebang = shellAnnotationSpecified || shellFlagSpecified
+            shellOverride <- Mr.asks shellTypeOverride
+            let ignoreShebang = shellAnnotationSpecified || isJust shellOverride
+            let executable = executableFromShebang shebangString
 
             unless ignoreShebang $
-                verifyShebang pos (executableFromShebang shebangString)
-            if ignoreShebang || isValidShell (executableFromShebang shebangString) /= Just False
+                verifyShebang pos executable
+            if ignoreShebang || isValidShell executable /= Just False
               then do
+                    unless sourced $ do
+                        filename <- Mr.asks currentFilename
+                        let dialect = fromMaybe Bash $ msum
+                                [shellOverride, shellFromAnnotations annotations executable, shellFromFilename filename]
+                        modifyState $ \state -> state { parseShellType = dialect }
                     commands <- readCompoundListOrEmpty
                     id <- endSpan start
                     readPendingHereDocs
@@ -3525,9 +3613,10 @@ system = lift . lift . lift
 parseShell env name contents = do
     (result, state) <- runParser env (parseWithNotes readScript) name contents
     case result of
-        Right (script, userstate) ->
+        Right (script, userstate) -> do
+            let isScriptLevelDisabled c = isAnnotationIgnoringCode (codeForParseNote c) script
             return newParseResult {
-                prComments = map toPositionedComment $ nub $ parseNotes userstate ++ parseProblems state,
+                prComments = map toPositionedComment $ filter (not . isScriptLevelDisabled) $ nub $ parseNotes userstate ++ parseProblems state,
                 prTokenPositions = Map.map startEndPosToPos (positionMap userstate),
                 prRoot = Just script
             }
